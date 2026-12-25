@@ -1,169 +1,192 @@
 import os
-import time
+from datetime import datetime
+from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZipFile
+
 from PySide6.QtCore import QThread, Signal
+
+from core import storage
+from core.insights import share
 from core.minecraft_runner import MinecraftRunner
-from core.java_manager import JavaManager
+from utils.i18n import tr
+from utils.settings import DATA_DIR
+
+
+def stages():
+    return {
+        "Download Libraries": tr("Бібліотеки гри", "Game libraries"),
+        "Download Assets": tr("Ресурси гри", "Game assets"),
+        "Install java runtime": tr("Встановлення Java", "Installing Java"),
+        "Installation complete": tr("Завершення етапу", "Finishing installation"),
+        "Running fabric installer": tr("Встановлення Fabric", "Installing Fabric"),
+    }
+
+
+def backup_worlds(data, report):
+    source = Path(data["path"], "saves")
+    files = [
+        p
+        for p in source.rglob("*")
+        if p.is_file()
+        and not p.is_symlink()
+        and p.resolve().is_relative_to(source.resolve())
+    ]
+    if not files:
+        raise ValueError(
+            tr(
+                "У цій збірці ще немає збережених світів.",
+                "There are no saved worlds in this instance.",
+            )
+        )
+    folder = Path(DATA_DIR) / "backups" / data["name"]
+    folder.mkdir(exist_ok=True, parents=True)
+    storage.require(folder, sum(p.stat().st_size for p in files) + len(files) * 512)
+    target = folder / datetime.now().strftime("%Y-%m-%d_%H-%M-%S-%f.zip")
+    partial = target.with_suffix(".part")
+    try:
+        with ZipFile(partial, "x", ZIP_DEFLATED) as archive:
+            archive.comment = data["version"].encode()
+            for index, path in enumerate(files, 1):
+                archive.write(path, path.relative_to(source.parent))
+                report(index * 100 // len(files))
+        os.replace(partial, target)
+    finally:
+        partial.unlink(missing_ok=True)
+    return target
+
 
 class InstallWorker(QThread):
     progress_signal = Signal(int)
     status_signal = Signal(str)
-    finished_signal = Signal(bool, str, dict) 
 
-    def __init__(self, instance_data):
+    def __init__(self, data, nickname, ram, action, shared=(), **java_options):
+        self.shared = shared
+        self.java_options = java_options
         super().__init__()
-        self.instance_data = instance_data
-        self._current = 0
-        self._max = 0
+        self.data = data.copy()
+        self.nickname = nickname
+        self.ram = ram
+        self.action = action
+        self.error = None
+        self.process = None
+        self.backup = None
+        self.total = 0
+        self.last = None
+        self.stage = ""
+
+    def report(self, percent):
+        if self.last != percent:
+            self.last = percent
+            self.progress_signal.emit(percent)
+
+    def status(self, text):
+        # Individual files arrive concurrently and would flood the GUI queue.
+        if text.startswith("Download ") and text not in stages():
+            if text == f"Download {self.data['version']}.jar":
+                text = tr("Завантаження клієнта Minecraft", "Downloading Minecraft")
+            else:
+                return
+        self.stage = text
+        self.status_signal.emit(stages().get(text, text))
+        if not text.startswith("Running processor"):
+            self.total = 0
+            self.report(-1)
+
+    def maximum(self, value):
+        # minecraft-launcher-lib 8 uses last index for these batches, but counts from one.
+        self.total = value + int(
+            self.stage
+            in ("Download Libraries", "Download Assets", "Install java runtime")
+            or self.stage.startswith(
+                (tr("Завантаження Java", "Downloading Java"), "Downloading Java")
+            )
+        )
+        self.report(0 if self.total > 0 else -1)
+
+    def progress(self, value):
+        if self.total > 0:
+            self.report(max(0, min(100, value * 100 // self.total)))
 
     def run(self):
         try:
-            version = self.instance_data["version"]
-            loader_type = self.instance_data["loader_type"]
-            launch_version_id = self.instance_data.get("launch_version_id")
-
-            # ==========================================
-            # ВИПРАВЛЕННЯ: Спочатку шукаємо Java!
-            # Без неї Forge/Fabric не зможуть встановитися.
-            # ==========================================
-            self.status_signal.emit("Пошук відповідної версії Java...")
-            required_java = JavaManager.get_required_java_version(version)
-            java_path = JavaManager.get_java_executable(required_java)
-
-            if not java_path:
-                self.finished_signal.emit(False, "Не вдалося знайти або завантажити Java! Перевірте інтернет-з'єднання.", {})
+            if self.action == "backup":
+                self.status(tr("Архівування світів", "Backing up worlds"))
+                self.backup = backup_worlds(self.data, self.report)
                 return
-
-            # Тепер перевіряємо, чи гра вже встановлена
-            is_installed = launch_version_id and MinecraftRunner.is_version_installed(launch_version_id)
-
-            if is_installed:
-                self.status_signal.emit("Гра вже встановлена, підготовка до запуску...")
-                self.progress_signal.emit(100)
-            else:
-                self.status_signal.emit(f"Встановлення {loader_type} {version}...")
-                callbacks = {
-                    "setStatus": self.status_signal.emit,
-                    "setProgress": self._set_progress,
-                    "setMax": self._set_max
-                }
-                
-                # ВАЖЛИВО: Передаємо знайдений шлях до Java у функцію встановлення!
-                success = MinecraftRunner.install_instance(
-                    self.instance_data, 
-                    callback_dict=callbacks,
-                    java_path=java_path # <--- Цей параметр вирішує WinError 2
+            callbacks = {
+                "setStatus": self.status,
+                "setMax": self.maximum,
+                "setProgress": self.progress,
+            }
+            java = MinecraftRunner.prepare(
+                self.data,
+                callbacks,
+                repair=self.action == "repair",
+                **self.java_options,
+            )
+            if self.action == "play":
+                self.status(tr("Запуск Minecraft", "Starting Minecraft"))
+                share(self.data, self.shared)
+                self.process = MinecraftRunner.launch_instance(
+                    self.data, self.nickname, self.ram, java
                 )
-                
-                if not success:
-                    self.finished_signal.emit(False, "Помилка встановлення. Можливо, відсутня Java або проблеми з інтернетом.", {})
-                    return
-
-            self.status_signal.emit("Запуск Minecraft...")
-            self.progress_signal.emit(100)
-
-            process = MinecraftRunner.launch_instance(
-                self.instance_data,
-                self.instance_data.get("_nickname", "Player"),
-                self.instance_data.get("_ram", 2048),
-                java_path
+            self.report(100)
+        except Exception as exc:  # noqa: BLE001 - report library failures across the Qt thread boundary
+            self.error = tr(
+                f"{self.stage or 'Підготовка'}\n{type(exc).__name__} • {exc}",
+                f"{self.stage or 'Preparing'}\n{type(exc).__name__} • {exc}",
             )
 
-            if not process:
-                self.finished_signal.emit(False, "Не вдалося запустити процес гри.", {})
-                return
 
-            # Відстеження крашу на старті (чекаємо 12 секунд)
-            self.msleep(12000) 
+def _log_excerpt(stream):
+    # Keep early mixin failures even after a long session or a verbose stack trace.
+    size = stream.seek(0, os.SEEK_END)
+    tail = max(0, size - 16000)
+    stream.seek(0)
+    hints = []
+    if tail:
+        start = stream.read(min(size, 1024 * 1024))
+        for line in start.splitlines():
+            if b"[CHAT]" in line:
+                continue
+            if any(
+                key in line
+                for key in (
+                    b"Mixin apply for mod ",
+                    b"Could not force-load ",
+                    b"org.embeddedt.modernfix.util.ClassInfoManager.doClear(",
+                )
+            ):
+                hints.append(line[:380])
+                if len(hints) >= 24:
+                    break
+    stream.seek(tail)
+    return b"\n".join([*dict.fromkeys(hints), stream.read(16000)])
 
-            exit_code = process.poll()
-            
-            if exit_code is not None:
-                # ГРА ВПАЛА!
-                error_log = f"Гра завершилася з кодом помилки {exit_code} протягом перших 12 секунд.\n\n"
-                instance_path = self.instance_data["path"]
-                
-                crash_info = self._get_crash_log(instance_path, loader_type)
-                
-                error_payload = {"instance_path": instance_path}
-                self.finished_signal.emit(False, error_log + crash_info, error_payload)
-            else:
-                # Гра працює!
-                from core.instance_manager import InstanceManager
-                updated_instances = InstanceManager().get_all_instances()
-                updated_data = next((i for i in updated_instances if i["name"] == self.instance_data["name"]), self.instance_data)
-                updated_data["_java_path"] = java_path
-                self.finished_signal.emit(True, "Гра запущена успішно!", updated_data)
-                
-        except Exception as e:
-            self.finished_signal.emit(False, f"Критична помилка лаунчера:\n{str(e)}", {})
 
-    def _get_crash_log(self, instance_path, loader_type):
-        current_time = time.time()
-        
-        # 1. Шукаємо свіжий crash-report
-        crash_reports_dir = os.path.join(instance_path, "crash-reports")
-        if os.path.exists(crash_reports_dir):
-            files = os.listdir(crash_reports_dir)
-            for f in files:
-                if f.endswith(".txt"):
-                    fpath = os.path.join(crash_reports_dir, f)
-                    if current_time - os.path.getmtime(fpath) < 120:
-                        with open(fpath, 'r', encoding='utf-8', errors='ignore') as file:
-                            return "=== ЗНАЙДЕНО ФАЙЛ КРАШУ (crash-reports) ===\n" + file.read(30000)
-
-        logs_dir = os.path.join(instance_path, "logs")
-        
-        # 2. Читаємо fml-client-latest.log для Forge
-        if loader_type == "Forge":
-            fml_log_path = os.path.join(logs_dir, "fml-client-latest.log")
-            if os.path.exists(fml_log_path):
-                with open(fml_log_path, 'r', encoding='utf-8', errors='ignore') as file:
-                    content = file.read()
-                    keywords = ["Exception", "Error", "FATAL", "Failed"]
-                    last_index = -1
-                    for kw in keywords:
-                        idx = content.rfind(kw)
-                        if idx > last_index:
-                            last_index = idx
-                    
-                    if last_index != -1:
-                        start = max(0, last_index - 2000)
-                        return "=== ЛОГ FORGE (fml-client-latest.log) ===\n" + content[start:start+25000]
-                    else:
-                        return "=== ЛОГ FORGE (fml-client-latest.log) ===\n" + content[-15000:]
-
-        # 3. Загальний лог latest.log (або для Fabric)
-        latest_log_path = os.path.join(logs_dir, "latest.log")
-        if os.path.exists(latest_log_path):
-            with open(latest_log_path, 'r', encoding='utf-8', errors='ignore') as file:
-                content = file.read()
-                keywords = ["Exception", "Error", "FATAL", "Stopped", "Stopping"]
-                last_index = -1
-                for kw in keywords:
-                    idx = content.rfind(kw)
-                    if idx > last_index:
-                        last_index = idx
-                
-                if last_index != -1:
-                    start = max(0, last_index - 2000)
-                    return "=== ЛОГ ГРИ (latest.log) ===\n" + content[start:start+25000]
-                else:
-                    return "=== ЛОГ ГРИ (latest.log) ===\n" + content[-10000:]
-
-        return "Деталі крашу не знайдено в логах."
-
-    def _set_progress(self, value):
-        self._current = value
-        self._calculate_percentage()
-
-    def _set_max(self, value):
-        self._max = value
-        self._calculate_percentage()
-
-    def _calculate_percentage(self):
-        if self._max > 0:
-            percentage = int((self._current / self._max) * 100)
-            percentage = min(percentage, 100) 
-            self.progress_signal.emit(percentage)
-        else:
-            self.progress_signal.emit(0)
+def crash_details(folder):
+    logs = Path(folder, "logs")
+    excerpts = []
+    try:
+        started = (logs / "launcher.log").stat().st_mtime
+    except OSError:
+        started = 0
+    reports = Path(folder, "crash-reports")
+    files = [
+        logs / name for name in ("launcher.log", "latest.log", "fml-client-latest.log")
+    ]
+    if reports.is_dir():
+        files.extend(sorted(reports.glob("crash-*.txt"), reverse=True)[:1])
+    for path in files:
+        name = path.name
+        try:
+            if path.stat().st_mtime + 2 < started:
+                continue
+            with path.open("rb") as stream:
+                content = (
+                    _log_excerpt(stream) if path.parent == logs else stream.read(16000)
+                )
+                excerpts.append(name + "\n" + content.decode("utf8", "replace"))
+        except OSError:
+            continue
+    return "\n".join(excerpts)
